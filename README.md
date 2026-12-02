@@ -4,7 +4,7 @@
 
 把科学文库下载的加密 PDF 导出为普通 PDF，用自己习惯的阅读器打开、标注，或者放到平板上离线阅读。
 
-[下载 Windows 版](https://github.com/wjtianze/wkreader-unlocker/releases/latest) · [反馈问题](https://github.com/wjtianze/wkreader-unlocker/issues)
+[下载 Windows 版](https://github.com/24jason/wkreader-unlocker/releases) · 
 
 ## 怎么用
 
@@ -32,8 +32,6 @@
 
 目前面向 **KXReader 1.1.3** 使用的科学文库 **Foxit ConnectedPDF DRM** 格式，支持批量处理不同书籍。
 
-**为什么必须用 1.1.3 的引擎？** 科学文库近期下发的文件改用了新版 contentKey（一条 419 字节的加密数据块），需要 OpenSSL 拆包。1.1.0 / 1.1.2 的 `gsdk.wasm` 不含 OpenSSL，解密时会直接以 `memory access out of bounds` 崩溃——这也是旧版工具在这类文件上报错的原因，且 1.1.2 阅读器本身同样打不开它们。导入 1.1.0 / 1.1.2 安装包时程序会明确提示改装 1.1.3。
-
 旧的 ScienceDecrypting / ScienceDecrypt 方案主要面向早期格式；如果它无法处理你新下载的文件，可以试试这个项目。WKReader Unlocker 是独立实现。[旧版方案参考](https://github.com/xwbperson/ScienceDecrypt/blob/master/decrypt.py)
 
 **不输入密码，并不代表所有文件的加密方式都一样。** 旧版 CAJViewer 文件、出版社附件封装等格式暂未支持，不能承诺所有科学文库文件都能导出。详细情况见[兼容性说明](docs/compatibility.md)。
@@ -42,7 +40,7 @@
 
 ## 持续维护与反馈
 
-**本项目会持续维护。如果现有方法失效，请通过 Issues 告知作者，作者会尽快适配新的方法。**
+**本项目不会持续维护。如果现有方法失效，请通过 Issues 告知原作者。**
 
 反馈时请写上工具版本、阅读器版本、Windows 版本和错误信息，也请说明文件能否在原阅读器中正常打开。不要在公开 Issues 上传书籍全文、许可配置或解密信息。
 
