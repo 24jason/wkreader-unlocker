@@ -7,6 +7,8 @@ const {verifyEngineFiles} = require('./setup-engine.cjs');
 globalThis.self = globalThis;
 globalThis.trace = () => {};
 const SERVER = 'https://cws-wkreader.sciencereading.cn';
+// 压缩对象流里没有可扫描的字典原文，枚举这些键覆盖常见 PDF 结构。
+const PDF_KEYS = ['Type','Subtype','Pages','Kids','Count','Parent','MediaBox','CropBox','BleedBox','TrimBox','ArtBox','Resources','Contents','Annots','Length','Filter','DecodeParms','Width','Height','ColorSpace','BitsPerComponent','XObject','Font','ExtGState','ProcSet','Properties','Shading','Pattern','Group','StructParents','Rotate','Author','Creator','Producer','CreationDate','ModDate','Title','Subject','Keywords','Encrypt','ID','Info','Root','Size','Prev','XRefStm','W','Index','ObjStm','N','First','Extends','Outlines','AcroForm','StructTreeRoot','OCProperties','OCGs','D','RBGroups','Order','OFF','Name','PageMode','PageLayout','OpenAction','Metadata','PieceInfo','LastModified','UserUnit','Fields','DA','DR','CO','NeedAppearances','SigFlags','Dest','A','P','S','C','K','Pg','V','FT','T','TU','TM','Ff','Rect','AP','AS','Border','IC','MK','BS','F','QuadPoints','URI','Desc','Alt','ActualText','Lang','Tabs','Delete'];
 
 async function request(route, fields) {
   const options = {headers: {'Foxit-App-Name': 'Creader_client', 'Cache-Control': 'no-cache'}, signal: AbortSignal.timeout(30000)};
@@ -42,15 +44,46 @@ async function getAccess(docURI, requestFn = request) {
   return {appID, contentKey: access[0].contentKey};
 }
 
-function unwrap(buffer) {
-  const match = /\/WrapperOffset\s+(\d+)/.exec(buffer.subarray(-8192).toString('latin1'));
-  if (!match) return buffer;
-  const offset = Number(match[1]);
-  if (!Number.isSafeInteger(offset) || offset < 10 || offset >= buffer.length ||
-      !/%%EOF\s*$/.test(buffer.subarray(Math.max(0,offset-40),offset).toString('latin1'))) {
-    throw new Error('包装页边界不正确，已停止保存。');
+function* backwards(buffer, needle) {
+  for (let at = buffer.lastIndexOf(needle); at >= 0; at = buffer.lastIndexOf(needle, at - 1)) yield at;
+}
+function textAt(buffer, start, length) {
+  return buffer.toString('latin1', Math.max(0, start), Math.min(buffer.length, start + length));
+}
+function objectOffsets(inner) {
+  const map = new Map(), size = 1 << 20, overlap = 64;
+  let carry = '';
+  for (let start = 0; start < inner.length; start += size) {
+    const text = carry + inner.toString('latin1', start, Math.min(inner.length, start + size));
+    const pattern = /(\d+)\s+0\s+obj\b/g;
+    for (let match = pattern.exec(text); match; match = pattern.exec(text)) {
+      const number = Number(match[1]);
+      if (Number.isSafeInteger(number) && !map.has(number)) map.set(number, start - carry.length + match.index);
+    }
+    carry = text.slice(-overlap);
   }
-  return buffer.subarray(0, offset);
+  return map;
+}
+function xrefObjectAt(inner, offset) {
+  if (!Number.isSafeInteger(offset) || offset < 0 || offset >= inner.length) return 0;
+  const match = /^(\d+)\s+\d+\s+obj\b/.exec(textAt(inner, offset, 4096));
+  if (!match) return 0;
+  const streamAt = inner.indexOf('stream', offset);
+  const end = streamAt >= 0 ? Math.min(inner.length, streamAt) : Math.min(inner.length, offset + 1024 * 1024);
+  return /\/Type\s*\/XRef\b/.test(textAt(inner, offset, end - offset)) ? Number(match[1]) : 0;
+}
+function unwrap(buffer) {
+  for (const at of backwards(buffer, '/WrapperOffset')) {
+    const match = /^\/WrapperOffset\s+(\d+)/.exec(textAt(buffer, at, 64));
+    if (!match) continue;
+    const offset = Number(match[1]);
+    if (!Number.isSafeInteger(offset) || offset < 10 || offset >= buffer.length ||
+        !/%%EOF\s*$/.test(buffer.toString('latin1', Math.max(0, offset - 40), offset))) {
+      throw new Error('包装页边界不正确，已停止保存。');
+    }
+    return buffer.subarray(0, offset);
+  }
+  return buffer;
 }
 
 // ---------- PDF 语法序列化（纯函数） ----------
@@ -68,9 +101,11 @@ function formatNumber(value) {
   }
   return trim(single.toFixed(8));
 }
-function escapeName(text) {
-  const bytes = new TextEncoder().encode(text);
+function escapeNameBytes(bytes) {
   return '/' + Array.from(bytes, b => (b >= 0x21 && b <= 0x7e && !'#()<>[]{}/%'.includes(String.fromCharCode(b))) ? String.fromCharCode(b) : '#' + b.toString(16).padStart(2, '0').toUpperCase()).join('');
+}
+function escapeName(text) {
+  return escapeNameBytes(new TextEncoder().encode(text));
 }
 function literalString(bytes) {
   let text = '(';
@@ -84,17 +119,22 @@ function literalString(bytes) {
 }
 // 在去掉包装页的内层 PDF 里定位交叉引用表：返回 xref 流对象号，或经典 xref 表的 trailer 文本。
 function locateTrailer(inner) {
-  const tailStart = Math.max(0, inner.length - 4096);
-  const tail = inner.subarray(tailStart).toString('latin1');
-  const at = tail.lastIndexOf('startxref');
-  const match = at >= 0 ? /startxref\s+(\d+)\s+%%EOF/.exec(tail.slice(at)) : null;
+  let match = null;
+  for (const at of backwards(inner, 'startxref')) {
+    match = /^startxref\s+(\d+)\s+%%EOF/.exec(textAt(inner, at, 96));
+    if (match) break;
+  }
   if (!match) throw new Error('找不到交叉引用表，已停止保存。');
   const offset = Number(match[1]); // startxref 的值是内层 PDF 内的绝对偏移
   if (!Number.isSafeInteger(offset) || offset < 0 || offset >= inner.length) throw new Error('交叉引用表位置不正确，已停止保存。');
-  const region = inner.subarray(offset, Math.min(inner.length, offset + 65536)).toString('latin1');
-  const stream = /^(\d+)\s+\d+\s+obj\b/.exec(region);
-  if (stream && /\/Type\s*\/XRef\b/.test(region)) return {xrefObject: Number(stream[1]), offset};
-  if (/^xref\b/.test(region)) return {trailer: region.slice(region.indexOf('trailer')), offset};
+  const xrefObject = xrefObjectAt(inner, offset);
+  if (xrefObject) return {xrefObject, offset};
+  if (/^xref\b/.test(textAt(inner, offset, 16))) {
+    // 经典 xref 表可能很长，直接在 startxref 之后定位 trailer 关键字。
+    const trailerAt = inner.indexOf('trailer', offset);
+    if (trailerAt < 0) throw new Error('找不到交叉引用表，已停止保存。');
+    return {trailer: textAt(inner, trailerAt, 8192), offset};
+  }
   throw new Error('交叉引用表无法识别，已停止保存。');
 }
 function parseTrailerText(text) {
@@ -140,13 +180,39 @@ function createReader(m, raw, doc, inner) {
   for (const name of ['e_Reference','e_Null','e_Boolean','e_Number','e_Name','e_String','e_Array','e_Dictionary','e_Stream']) if (!T?.[name]) throw new Error('阅读引擎对象类型定义不一致。');
   const typeOf = object => object.GetType().value;
   let template = null;
-  for (let n = 1; n < 1000 && !template; n++) {const o=doc.GetIndirectObject(n);if (o && typeOf(o) === T.e_Dictionary.value) template=o.GetDict().$$;}
+  for (let n = 1; n <= 2 && !template; n++) {const o=doc.GetIndirectObject(n);if (o && typeOf(o) === T.e_Dictionary.value) template=o.GetDict().$$;}
   if (!template) throw new Error('无法读取文档字典。');
-  // embind 的 PDFDictionary 方法只依赖 $$.ptr，可直接用 C++ 字典指针构造包装对象。
-  const dictionaryEntries = pointer => {
-    const d = Object.create(m.PDFDictionary.prototype); d.$$ = {ptrType: template.ptrType, ptr: pointer, count: 0};
-    const out = []; let pos = d.MoveNext(0); // 起点必须是 0；传 1 会跳过首项
-    while (pos) {out.push([d.GetKey(pos).toString(), d.GetValue(pos)]); pos = d.MoveNext(pos);}
+  const offsetsByNumber = objectOffsets(inner);
+  let currentObjectNumber = 0;
+  const setObjectNumber = n => {currentObjectNumber = n;};
+  const dictionaryOf = object => object.GetDict() || raw.objGetDict(object.$$.ptr);
+  // 字典对象用引擎返回的原生包装，流字典只能用 C++ 指针临时构造包装。
+  const dictionaryEntries = source => {
+    const dict = typeof source === 'number' ? Object.assign(Object.create(m.PDFDictionary.prototype), {$$: {ptrType: template.ptrType, ptr: source, count: 0}}) : source;
+    const out = []; const first = dict.MoveNext(0); // 起点必须是 0；传 1 会跳过首项
+    if (first < 0) {
+      // 部分 DRM 字典的游标接口返回 -1，用常用键表和原文候选名逐个判定并取值。
+      const keys = new Set(PDF_KEYS);
+      const offset = offsetsByNumber.get(currentObjectNumber);
+      if (offset !== undefined) {
+        const streamAt = inner.indexOf('stream', offset);
+        const end = streamAt >= 0 ? Math.min(streamAt, offset + 65536) : Math.min(inner.length, offset + 65536);
+        const region = inner.toString('latin1', offset, end);
+        for (const match of region.matchAll(/\/([^\s\/<>\[\](){}%]+)/g)) keys.add(match[1]);
+      }
+      for (const key of keys) {
+        const name = new m.String(key);
+        try {if (dict.HasKey(name)) out.push([key, dict.GetElement(name)]);}
+        catch (e) {
+          if (process.env.WKREADER_DEBUG) console.error('按键取值失败：对象 ' + currentObjectNumber + '，键 /' + key + '，' + (e && e.constructor && e.constructor.name || typeof e));
+          throw e;
+        }
+        finally {name.delete();}
+      }
+      return out;
+    }
+    let pos = first;
+    while (pos > 0) {out.push([dict.GetKey(pos).toString(), dict.GetValue(pos)]); pos = dict.MoveNext(pos);}
     return out;
   };
   const referenceNumber = object => {const target = object.GetDirectObject(); return target ? target.GetObjNum() : 0;};
@@ -166,16 +232,27 @@ function createReader(m, raw, doc, inner) {
       case T.e_Null.value: return 'null';
       case T.e_Boolean.value: return object.GetBoolean() ? 'true' : 'false';
       case T.e_Number.value: return formatNumber(object.GetFloat());
-      case T.e_Name.value: return escapeName(object.GetName().toString());
+      case T.e_Name.value: {
+        const name = object.GetName();
+        return escapeNameBytes(stringBytes(name.$$.ptr));
+      }
       case T.e_String.value: return literalString(stringBytes(object.$$.ptr + 20));
       case T.e_Array.value: {const a=object.GetArray();const parts=[];for (let i=0,n=a.GetElementCount();i<n;i++) parts.push(serialize(a.GetElement(i),depth+1));return '['+parts.join(' ')+']';}
-      case T.e_Dictionary.value: return serializeDictionary(raw.objGetDict(object.$$.ptr), depth+1);
+      case T.e_Dictionary.value: return serializeDictionary(dictionaryOf(object), depth+1);
       default: throw new Error('遇到无法序列化的对象类型：'+typeOf(object)+'。');
     }
   }
-  function serializeDictionary(pointer, depth) {
+  function serializeDictionary(dict, depth) {
     const parts = ['<<'];
-    for (const [key,value] of dictionaryEntries(pointer)) parts.push(escapeName(key), serialize(value, depth));
+    for (const [key,value] of dictionaryEntries(dict)) {
+      let text;
+      try {text = serialize(value, depth);}
+      catch (e) {
+        if (process.env.WKREADER_DEBUG) console.error('序列化键值失败：对象 ' + currentObjectNumber + '，键 /' + key + '，' + (e && e.constructor && e.constructor.name || typeof e));
+        throw e;
+      }
+      parts.push(escapeName(key), text);
+    }
     parts.push('>>'); return parts.join(' ');
   }
   // StreamAcc(raw=1, dec=1)：取已解密、未解码滤镜的原始流字节。
@@ -189,8 +266,8 @@ function createReader(m, raw, doc, inner) {
     } finally {raw.accDtor(acc);}
   };
   const isName = (object, text) => typeOf(object) === T.e_Name.value && object.GetName().toString() === text;
-  function streamDictionary(pointer, length) {
-    const entries = dictionaryEntries(pointer);
+  function streamDictionary(dict, length) {
+    const entries = dictionaryEntries(dict);
     const filter = entries.find(([key]) => key === 'Filter');
     let filterText = null;
     if (filter) {
@@ -210,11 +287,11 @@ function createReader(m, raw, doc, inner) {
     const xrefObjects = new Set();
     const info = {root: 0, info: 0, size: 0, id: null, xrefObjects};
     if (located.xrefObject === undefined) return Object.assign(info, parseTrailerText(located.trailer));
-    const objectNumberAt = offset => {const head = inner.subarray(offset, Math.min(inner.length, offset + 4096)).toString('latin1'); return /^(\d+)\s+\d+\s+obj\b/.test(head) && /\/Type\s*\/XRef\b/.test(head) ? Number(head.match(/^(\d+)/)[1]) : 0;};
     let current = located.xrefObject, guard = 0;
     while (current && guard++ < 100) {
       xrefObjects.add(current);
-      const entries = dictionaryEntries(raw.objGetDict(doc.GetIndirectObject(current).$$.ptr));
+      setObjectNumber(current);
+      const entries = dictionaryEntries(dictionaryOf(doc.GetIndirectObject(current)));
       const entry = key => entries.find(([name]) => name === key);
       const reference = key => {const e = entry(key); return e && typeOf(e[1]) === T.e_Reference.value ? referenceNumber(e[1]) : 0;};
       if (entry('Root')) info.root = reference('Root');
@@ -223,13 +300,18 @@ function createReader(m, raw, doc, inner) {
       const ids = entry('ID');
       if (ids && typeOf(ids[1]) === T.e_Array.value && ids[1].GetArray().GetElementCount() >= 2) {const a = ids[1].GetArray(); info.id = [hexString(a.GetElement(0)), hexString(a.GetElement(1))];}
       const prev = entry('Prev');
-      current = prev && typeOf(prev[1]) === T.e_Number.value ? objectNumberAt(prev[1].GetFloat()) : 0;
+      current = prev && typeOf(prev[1]) === T.e_Number.value ? xrefObjectAt(inner, prev[1].GetFloat()) : 0;
     }
     return info;
   }
-  return {T, typeOf, serialize, streamBytes, streamDictionary, trailerInfo};
+  return {T, typeOf, serialize, streamBytes, streamDictionary, trailerInfo, setObjectNumber};
 }
 
+function lastObjectNumber(size, offsets) {
+  let last = size - 1;
+  for (const n of offsets.keys()) if (n > last) last = n;
+  return last;
+}
 function writeAll(fd, buffer) {
   let written = 0;
   while (written < buffer.length) written += fs.writeSync(fd, buffer, written, buffer.length - written);
@@ -304,7 +386,7 @@ async function exportFile(m, raw, filename, outDir, report = () => {}) {
     if (pages < 1) throw new Error('解密后没有页面。');
     console.log('解密成功，共 ' + pages + ' 页；正在保存……');
     report(30, '解密成功，共 ' + pages + ' 页；正在写出 PDF 对象……');
-    const {T, typeOf, serialize, streamBytes, streamDictionary, trailerInfo} = createReader(m, raw, doc, inner);
+    const {T, typeOf, serialize, streamBytes, streamDictionary, trailerInfo, setObjectNumber} = createReader(m, raw, doc, inner);
     const trailer = trailerInfo();
     if (!trailer.root || !doc.GetIndirectObject(trailer.root)) throw new Error('无法定位文档目录对象。');
     let size = trailer.size;
@@ -336,21 +418,33 @@ async function exportFile(m, raw, filename, outDir, report = () => {}) {
       const object = doc.GetIndirectObject(n);
       if (!object || trailer.xrefObjects.has(n)) continue;
       const type = typeOf(object);
+      setObjectNumber(n);
       offsets.set(n, position);
+      let step = '';
       try {
         if (type === T.e_Stream.value) {
+          step = '读取数据流';
           const bytes = streamBytes(object.$$.ptr);
+          step = '写出数据流字典';
           write(Buffer.from(n+' 0 obj\n'+streamDictionary(raw.objGetDict(object.$$.ptr), bytes.length)+'\nstream\n','latin1'));
+          step = '写出数据流';
           write(bytes);
           write(Buffer.from('\nendstream\nendobj\n','latin1'));
           streams++;
         } else {
+          step = '序列化对象';
           write(Buffer.from(n+' 0 obj\n'+serialize(object,0)+'\nendobj\n','latin1'));
         }
-      } catch (e) {throw new Error('写出对象 ' + n + ' 时失败：' + e.message);}
+      } catch (e) {
+        if (process.env.WKREADER_DEBUG) {
+          const name = e && e.constructor && e.constructor.name ? e.constructor.name : typeof e;
+          console.error('对象 ' + n + '（类型 ' + type + '，步骤 ' + step + '）异常：' + name + '，' + String(e && e.stack || e));
+        }
+        throw new Error('写出对象 ' + n + ' 时失败：' + (e && e.message ? e.message : String(e)));
+      }
     }
     const xrefPosition = position;
-    const last = Math.max(size - 1, ...offsets.keys());
+    const last = lastObjectNumber(size, offsets);
     const rows = ['xref','0 '+(last+1),'0000000000 65535 f '];
     for (let n = 1; n <= last; n++) {const at = offsets.get(n); rows.push(at === undefined ? '0000000000 00000 f ' : String(at).padStart(10,'0')+' 00000 n ');}
     const trailerLines = ['<<','/Size',String(last+1),'/Root',trailer.root+' 0 R'];
@@ -367,8 +461,12 @@ async function exportFile(m, raw, filename, outDir, report = () => {}) {
       ReadBlock(p,o,n) {if(o<0||o+n>plain.length)return false;m.HEAPU8.set(plain.subarray(o,o+n),p);return true;}
     });
     verification = new m.PDFDoc(verifyReader,false);
-    if (verification.Load(str('')).value !== 0 || verification.IsEncrypted() || verification.GetPageCount() !== pages) {
-      throw new Error('输出检查失败：文件无法打开、仍有加密或页数不符。');
+    const loadResult = verification.Load(str('')).value;
+    const encrypted = loadResult === 0 ? verification.IsEncrypted() : null;
+    const outputPages = loadResult === 0 ? verification.GetPageCount() : null;
+    if (process.env.WKREADER_DEBUG) console.error('核验：Load=' + loadResult + '，IsEncrypted=' + encrypted + '，GetPageCount=' + outputPages + '，期望页数=' + pages);
+    if (loadResult !== 0 || encrypted || outputPages !== pages) {
+      throw new Error('输出检查失败：Load=' + loadResult + '，加密=' + encrypted + '，页数=' + outputPages + '，期望=' + pages + '。');
     }
     fs.renameSync(partial, output); partial = null;
     console.log('完成：' + output + '\n核验：' + pages + ' 页，' + streams + ' 个数据流，未加密。');
@@ -376,7 +474,10 @@ async function exportFile(m, raw, filename, outDir, report = () => {}) {
     return output;
   } finally {
     if (fd !== null) try {fs.closeSync(fd);} catch {}
-    if (partial) try {fs.unlinkSync(partial);} catch {}
+    if (partial) {
+      if (process.env.WKREADER_KEEP_PARTIAL) console.error('保留未完成输出：' + partial);
+      else try {fs.unlinkSync(partial);} catch {}
+    }
     for (const object of [verification,verifyReader,doc,reader,...strings]) {
       try {object?.delete();} catch {}
     }
@@ -397,11 +498,15 @@ async function main() {
   for (const [index, filename] of args.entries()) {
     // 单文件进度换算为多文件整体进度
     const report = (percent, text) => progress(index, total, (index + percent / 100) / total * 100, (total > 1 ? '[' + (index + 1) + '/' + total + '] ' : '') + text);
-    try {await exportFile(m,raw,filename,outDir,report);} catch(e) {failures++;console.error('失败：'+filename+'\n'+(e.message === 'fetch failed' ? '无法连接科学文库文档服务，请检查网络后重试。' : e.message));}
+    try {await exportFile(m,raw,filename,outDir,report);} catch(e) {
+      failures++;
+      if (process.env.WKREADER_DEBUG) console.error(e && e.stack || e);
+      console.error('失败：'+filename+'\n'+(e.message === 'fetch failed' ? '无法连接科学文库文档服务，请检查网络后重试。' : e.message));
+    }
   }
   console.log('处理结束：成功 '+(args.length-failures)+'，失败 '+failures+'。');
   process.exitCode = failures ? 1 : 0;
   process.exit(process.exitCode);
 }
 if (require.main === module) main().catch(e=>{console.error('错误：'+e.message);process.exitCode=1;process.exit(1);});
-module.exports = {getAccess, readDocumentUri, unwrap, formatNumber, escapeName, literalString, locateTrailer, parseTrailerText};
+module.exports = {getAccess, readDocumentUri, unwrap, formatNumber, escapeName, escapeNameBytes, objectOffsets, literalString, locateTrailer, parseTrailerText, xrefObjectAt, lastObjectNumber};
