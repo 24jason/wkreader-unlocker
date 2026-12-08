@@ -55,7 +55,7 @@ test('明确区分旧版格式',()=>{
   assert.equal(result.compatibility,'尚未支持');
 });
 
-const {formatNumber,escapeName,literalString,locateTrailer,parseTrailerText,readDocumentUri}=require('../src/export.cjs');
+const {formatNumber,escapeName,escapeNameBytes,objectOffsets,literalString,locateTrailer,parseTrailerText,readDocumentUri,xrefObjectAt,lastObjectNumber}=require('../src/export.cjs');
 const {verifyEngineFiles,EXPECTED,ENGINE_VERSION}=require('../src/setup-engine.cjs');
 test('超过字符串长度上限的 PDF 仍能读到文档标识',()=>{
   const largePdf=Buffer.alloc(589*1024*1024);
@@ -87,6 +87,14 @@ test('名字按 PDF 规则转义，字面字符串保留原始字节',()=>{
   assert.equal(escapeName('中'),'/#E4#B8#AD');
   assert.equal(literalString(Buffer.from([0x61,0x28,0x62,0x29,0x63,0x5c,0x64,0x0a,0x00,0xff])),'(a\\(b\\)c\\\\d\\012\\000\\377)');
 });
+test('原始名称字节按 PDF 规则转义，不重复编码',()=>{
+  assert.equal(escapeNameBytes(Buffer.from([0xE5,0x9B,0xBE,0x3F])),'/#E5#9B#BE?');
+  assert.equal(escapeNameBytes(Buffer.from('Type')),'/Type');
+});
+test('分块扫描能建立对象偏移表',()=>{
+  const body=Buffer.from('%PDF-1.7\n1 0 obj\n<< >>\nendobj\n');
+  assert.equal(objectOffsets(body).get(1),9);
+});
 test('识别 xref 流与经典 xref 表的 trailer',()=>{
   const body=Buffer.from('%PDF-1.7\n2586 0 obj\n<< /Type /XRef /Size 2587 >>\nstream\n');
   const xrefStart=Buffer.from('%PDF-1.7\n').length;
@@ -96,6 +104,43 @@ test('识别 xref 流与经典 xref 表的 trailer',()=>{
   const parsed=parseTrailerText(locateTrailer(classic).trailer);
   assert.deepEqual(parsed,{root:2,info:1,size:3,id:['824A3B53','E6007576']});
   assert.throws(()=>locateTrailer(Buffer.from('%PDF-1.4\nno xref here')),/找不到交叉引用表/);
+});
+test('长经典 xref 表仍能定位 trailer',()=>{
+  const header='%PDF-1.7\n';
+  const xrefStart=header.length;
+  const rows='0000000000 00000 f \n'.repeat(8000);
+  const pdf=Buffer.from(header+'xref\n0 8001\n'+rows+'trailer\n<< /Size 8001 /Root 3944 0 R >>\nstartxref\n'+xrefStart+'\n%%EOF\n','latin1');
+  const parsed=parseTrailerText(locateTrailer(pdf).trailer);
+  assert.equal(parsed.root,3944);
+  assert.equal(parsed.size,8001);
+});
+test('包装偏移远离文件尾时仍能解包',()=>{
+  const payload=Buffer.from('%PDF-1.7\n%%EOF\n');
+  const wrapper=Buffer.from('/WrapperOffset '+payload.length+'\n'+'A'.repeat(10000)+'\n%%EOF');
+  assert.deepEqual(unwrap(Buffer.concat([payload,wrapper])),payload);
+});
+test('startxref 远离文件尾时仍能定位交叉引用表',()=>{
+  const header='%PDF-1.4\n';
+  const pdf=Buffer.from(header+'xref\n0 1\n0000000000 65535 f \ntrailer\n<< /Size 1 /Root 1 0 R >>\nstartxref\n'+header.length+'\n%%EOF\n'+' '.repeat(10000),'latin1');
+  assert.equal(locateTrailer(pdf).offset,header.length);
+});
+test('超长 xref 流字典仍能识别对象号',()=>{
+  const header='%PDF-1.7\n';
+  const xrefStart=header.length;
+  const dict='<< /Size 2 /Prop /'+'A'.repeat(70000)+' /Type /XRef >>';
+  const pdf=Buffer.from(header+'5 0 obj\n'+dict+'\nstream\ndata\nendstream\nendobj\nstartxref\n'+xrefStart+'\n%%EOF\n','latin1');
+  assert.equal(locateTrailer(pdf).xrefObject,5);
+});
+test('大文件分块边界上的 DRM 特征仍能识别',()=>{
+  const buffer=Buffer.alloc(2*1024*1024,0x20);
+  buffer.write('%PDF-1.7\n',0,'latin1');
+  buffer.write('/Filter /FoxitConnectedPDFDRM',1024*1024-8,'latin1');
+  assert.equal(inspectBuffer(buffer).format,'Foxit ConnectedPDF DRM');
+});
+test('对象数超过参数上限仍能计算 xref 最大对象号',()=>{
+  const offsets=new Map();
+  for(let n=0;n<200000;n++) offsets.set(n,0);
+  assert.equal(lastObjectNumber(1,offsets),199999);
 });
 test('引擎文件必须与 KXReader '+ENGINE_VERSION+' 一致且包含 openssl.wasm',()=>{
   assert.ok(Object.keys(EXPECTED).some(member=>member.endsWith('/openssl.wasm')));
