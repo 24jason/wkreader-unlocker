@@ -2,6 +2,7 @@
 const fs = require('fs');
 const path = require('path');
 const vm = require('vm');
+const zlib = require('zlib');
 const buffer = require('node:buffer');
 const {verifyEngineFiles} = require('./setup-engine.cjs');
 globalThis.self = globalThis;
@@ -174,6 +175,25 @@ async function loadEngine(base) {
   return {m, raw};
 }
 
+// 解压后的对象流原文：头部是「对象号 相对偏移」对，其后是各对象的字典原文。
+function parseObjectStream(text, count, first) {
+  const result = new Map();
+  if (!Number.isSafeInteger(count) || count < 1 || count > 100000 || !Number.isSafeInteger(first) || first < 0 || first > text.length) return result;
+  const header = text.slice(0, first).trim().split(/\s+/).map(Number);
+  if (header.length < count * 2) return result;
+  for (let i = 0; i < count; i++) {
+    const objectNumber = header[i * 2], relative = header[i * 2 + 1];
+    if (!Number.isSafeInteger(objectNumber) || objectNumber < 1 || !Number.isSafeInteger(relative) || relative < 0) continue;
+    const start = first + relative;
+    const end = i + 1 < count ? first + header[i * 2 + 3] : text.length;
+    if (start >= end || start >= text.length) continue;
+    const content = text.slice(start, Math.min(end, start + 65536));
+    const keys = new Set(Array.from(content.matchAll(/\/([^\s\/<>\[\](){}%]+)/g), match => match[1]));
+    if (keys.size) result.set(objectNumber, [...keys]);
+  }
+  return result;
+}
+
 // ---------- 从引擎内存读取已解密对象 ----------
 function createReader(m, raw, doc, inner) {
   const T = m.PDFObjectType;
@@ -183,6 +203,8 @@ function createReader(m, raw, doc, inner) {
   for (let n = 1; n <= 2 && !template; n++) {const o=doc.GetIndirectObject(n);if (o && typeOf(o) === T.e_Dictionary.value) template=o.GetDict().$$;}
   if (!template) throw new Error('无法读取文档字典。');
   const offsetsByNumber = objectOffsets(inner);
+  // 压缩对象流中的对象没有独立字典原文，解压后按对象号记录真实键名。
+  const objectStreamKeys = new Map();
   let currentObjectNumber = 0;
   const setObjectNumber = n => {currentObjectNumber = n;};
   const dictionaryOf = object => object.GetDict() || raw.objGetDict(object.$$.ptr);
@@ -191,8 +213,9 @@ function createReader(m, raw, doc, inner) {
     const dict = typeof source === 'number' ? Object.assign(Object.create(m.PDFDictionary.prototype), {$$: {ptrType: template.ptrType, ptr: source, count: 0}}) : source;
     const out = []; const first = dict.MoveNext(0); // 起点必须是 0；传 1 会跳过首项
     if (first < 0) {
-      // 部分 DRM 字典的游标接口返回 -1，用常用键表和原文候选名逐个判定并取值。
+      // 部分 DRM 字典的游标接口返回 -1，用常用键表、对象流原文和独立对象原文逐个判定并取值。
       const keys = new Set(PDF_KEYS);
+      for (const key of objectStreamKeys.get(currentObjectNumber) || []) keys.add(key);
       const offset = offsetsByNumber.get(currentObjectNumber);
       if (offset !== undefined) {
         const streamAt = inner.indexOf('stream', offset);
@@ -265,6 +288,24 @@ function createReader(m, raw, doc, inner) {
       return data && size ? Buffer.from(m.HEAPU8.subarray(data, data + size)) : Buffer.alloc(0);
     } finally {raw.accDtor(acc);}
   };
+  // 对象流里保存的是多个对象的字典原文，解压后按对象号记录键名，供游标失效时回退。
+  function collectObjectStreamKeys() {
+    for (const [number, offset] of offsetsByNumber) {
+      if (!/\/Type\s*\/ObjStm\b/.test(textAt(inner, offset, 512))) continue;
+      const object = doc.GetIndirectObject(number);
+      if (!object || typeOf(object) !== T.e_Stream.value) continue;
+      let bytes;
+      try {bytes = zlib.inflateSync(streamBytes(object.$$.ptr));} catch {continue;}
+      const text = bytes.toString('latin1');
+      const entries = dictionaryEntries(dictionaryOf(object));
+      const countEntry = entries.find(([key]) => key === 'N');
+      const firstEntry = entries.find(([key]) => key === 'First');
+      if (!countEntry || !firstEntry) continue;
+      const count = Number(countEntry[1].GetFloat()), first = Number(firstEntry[1].GetFloat());
+      for (const [objectNumber, keys] of parseObjectStream(text, count, first)) objectStreamKeys.set(objectNumber, keys);
+    }
+  }
+  collectObjectStreamKeys();
   const isName = (object, text) => typeOf(object) === T.e_Name.value && object.GetName().toString() === text;
   function streamDictionary(dict, length) {
     const entries = dictionaryEntries(dict);
@@ -509,4 +550,4 @@ async function main() {
   process.exit(process.exitCode);
 }
 if (require.main === module) main().catch(e=>{console.error('错误：'+e.message);process.exitCode=1;process.exit(1);});
-module.exports = {getAccess, readDocumentUri, unwrap, formatNumber, escapeName, escapeNameBytes, objectOffsets, literalString, locateTrailer, parseTrailerText, xrefObjectAt, lastObjectNumber};
+module.exports = {getAccess, readDocumentUri, unwrap, formatNumber, escapeName, escapeNameBytes, objectOffsets, parseObjectStream, literalString, locateTrailer, parseTrailerText, xrefObjectAt, lastObjectNumber};

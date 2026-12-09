@@ -55,7 +55,7 @@ test('明确区分旧版格式',()=>{
   assert.equal(result.compatibility,'尚未支持');
 });
 
-const {formatNumber,escapeName,escapeNameBytes,objectOffsets,literalString,locateTrailer,parseTrailerText,readDocumentUri,xrefObjectAt,lastObjectNumber}=require('../src/export.cjs');
+const {formatNumber,escapeName,escapeNameBytes,objectOffsets,parseObjectStream,literalString,locateTrailer,parseTrailerText,readDocumentUri,xrefObjectAt,lastObjectNumber}=require('../src/export.cjs');
 const {verifyEngineFiles,EXPECTED,ENGINE_VERSION}=require('../src/setup-engine.cjs');
 test('超过字符串长度上限的 PDF 仍能读到文档标识',()=>{
   const largePdf=Buffer.alloc(589*1024*1024);
@@ -94,6 +94,15 @@ test('原始名称字节按 PDF 规则转义，不重复编码',()=>{
 test('分块扫描能建立对象偏移表',()=>{
   const body=Buffer.from('%PDF-1.7\n1 0 obj\n<< >>\nendobj\n');
   assert.equal(objectOffsets(body).get(1),9);
+});
+test('压缩对象流中的字体键名可提取，字典不丢失后代字体',()=>{
+  const entries='11196 0 11197 109 ';
+  const first=entries.length;
+  const text=entries+'<</BaseFont/VEZFKS+AdobeSongStd-Light/Encoding/Identity-H/DescendantFonts 14064 0 R/Type/Font/Subtype/Type0>><</Type/FontDescriptor/Flags 4>>';
+  const keys=parseObjectStream(text,2,first);
+  assert.deepEqual(keys.get(11196),['BaseFont','VEZFKS+AdobeSongStd-Light','Encoding','Identity-H','DescendantFonts','Type','Font','Subtype','Type0']);
+  assert.deepEqual(keys.get(11197),['Type','FontDescriptor','Flags']);
+  assert.equal(parseObjectStream(text,2,text.length+1).size,0);
 });
 test('识别 xref 流与经典 xref 表的 trailer',()=>{
   const body=Buffer.from('%PDF-1.7\n2586 0 obj\n<< /Type /XRef /Size 2587 >>\nstream\n');
